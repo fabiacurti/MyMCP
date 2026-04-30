@@ -1,0 +1,127 @@
+name: .NET CI/CD
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    name: Build and Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        dotnet-version: [8.0.x]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v3
+        with:
+          dotnet-version: ${{ matrix.dotnet-version }}
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ matrix.dotnet-version }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-${{ matrix.dotnet-version }}-
+            nuget-${{ runner.os }}-
+
+      - name: Restore dependencies
+        run: dotnet restore MyMCP.sln
+
+      - name: Build solution
+        run: dotnet build MyMCP.sln -c Release --no-restore
+
+      - name: Run tests
+        run: dotnet test MyMCP.sln -c Release --no-build --verbosity normal
+
+      - name: Publish release artifact
+        run: |
+          dotnet publish MyMCP.csproj -c Release -o ./publish /p:UseAppHost=false
+
+      - name: Upload publish artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: publish-output
+          path: publish
+
+  code-quality:
+    name: Code Quality
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v3
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-8.0.x-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-8.0.x-
+            nuget-${{ runner.os }}-
+
+      - name: Restore dependencies
+        run: dotnet restore MyMCP.sln
+
+      - name: Static analysis build
+        run: dotnet build MyMCP.sln -c Release --no-restore /warnaserror /p:TreatWarningsAsErrors=true
+
+      - name: Sanity test pass
+        run: dotnet test MyMCP.sln -c Release --no-build --verbosity normal
+
+  docker-build:
+    name: Docker Build
+    needs: [build-and-test, code-quality]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: |
+          docker build --pull --progress=plain -f Dockerfile \
+            -t mymcp:latest \
+            -t mymcp:sha-${{ github.sha }} .
+
+      - name: Set image tags
+        run: echo "IMAGE_TAG=sha-${{ github.sha }}" >> $GITHUB_ENV
+
+      - name: Upload docker metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-metadata
+          path: Dockerfile
+
+  security-scan:
+    name: Security Scan
+    needs: docker-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Scan Docker image with Trivy
+        run: |
+          docker pull aquasec/trivy:latest
+          docker run --rm --security-opt seccomp=unconfined -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image \
+            --exit-code 1 --severity HIGH,CRITICAL mymcp:latest
